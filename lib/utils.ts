@@ -51,5 +51,5 @@ export function parseInputAmount(value: string): bigint {
   if (!value || isNaN(Number(value))) return BigInt(0)
   const [whole, fraction = ""] = value.split(".")
   const paddedFraction = fraction.slice(0, DECIMALS).padEnd(DECIMALS, "0")
-  return BigInt(whole) * SCALE_FACTOR + BigInt(paddedFraction)
+ return BigInt(whole || "0") * SCALE_FACTOR + BigInt(paddedFraction)
 }

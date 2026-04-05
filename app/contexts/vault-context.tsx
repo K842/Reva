@@ -19,13 +19,29 @@ import {
 } from "@/lib/contract-wrapper"
 import { pollTransaction } from "@/lib/stellar-rpc"
 
-type TxStatus =
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export type TxStatus =
   | "idle"
   | "approving"
   | "submitting"
   | "confirming"
   | "success"
   | "error"
+
+export type VaultStats = {
+  tvl: bigint
+  apy: number
+  totalShares: bigint
+  pricePerShare: bigint
+}
+
+export type UserPosition = {
+  shares: bigint
+  currentValue: bigint
+  principalDeposited: bigint
+  yieldEarned: bigint
+}
 
 type TxResult = {
   success: boolean
@@ -34,39 +50,52 @@ type TxResult = {
 }
 
 type VaultContextType = {
-  tvl: bigint
-  pricePerShare: bigint
-  userShares: bigint
-  userValue: bigint
+  // Shaped data for components
+  vaultStats: VaultStats | null
+  userPosition: UserPosition | null
+  // Raw values
   tokenBalance: bigint
+  // State
   isLoading: boolean
   txStatus: TxStatus
   lastTxHash: string | null
+  lastOperationType: "deposit" | "withdraw" | null
   txError: string | null
+  // Actions
   deposit: (amount: bigint) => Promise<TxResult>
   withdraw: (shares: bigint) => Promise<TxResult>
   refetch: () => void
   resetTxStatus: () => void
 }
 
+// ── Context ───────────────────────────────────────────────────────────────────
+
 const VaultContext = createContext<VaultContextType | null>(null)
+
+const FALLBACK_ADDRESS = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+const APY_PERCENT = 8 // matches your contract's 800 bps rate
 
 export function VaultProvider({ children }: { children: React.ReactNode }) {
   const { walletAddress, isConnected, signTransaction } = useWallet()
 
+  // Raw state
   const [tvl, setTvl] = useState<bigint>(BigInt(0))
-  const [pricePerShare, setPricePerShare] = useState<bigint>(BigInt(1_000_000))
-  const [userShares, setUserShares] = useState<bigint>(BigInt(0))
-  const [userValue, setUserValue] = useState<bigint>(BigInt(0))
-  const [tokenBalance, setTokenBalance] = useState<bigint>(BigInt(0))
+  const [pricePerShare, setPricePerShare] = useState<bigint>(1_000_000n)
+  const [userShares, setUserShares] = useState<bigint>(0n)
+  const [userValue, setUserValue] = useState<bigint>(0n)
+  const [totalShares, setTotalShares] = useState<bigint>(0n)
+  const [tokenBalance, setTokenBalance] = useState<bigint>(0n)
+
+  // UI state
   const [isLoading, setIsLoading] = useState(false)
   const [txStatus, setTxStatus] = useState<TxStatus>("idle")
   const [lastTxHash, setLastTxHash] = useState<string | null>(null)
+  const [lastOperationType, setLastOperationType] = useState<"deposit" | "withdraw" | null>(null)
   const [txError, setTxError] = useState<string | null>(null)
 
-  // Use a fallback public address for TVL reads when not connected
-  const FALLBACK = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
-  const caller = walletAddress || FALLBACK
+  const caller = walletAddress || FALLBACK_ADDRESS
+
+  // ── Data fetching ────────────────────────────────────────────────────────
 
   const fetchData = useCallback(async () => {
     setIsLoading(true)
@@ -77,6 +106,11 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       ])
       setTvl(tvlVal)
       setPricePerShare(priceVal)
+
+      // totalShares = tvl * SCALE / pricePerShare
+      if (priceVal > 0n) {
+        setTotalShares((tvlVal * 1_000_000n) / priceVal)
+      }
 
       if (isConnected && walletAddress) {
         const [shares, value, balance] = await Promise.all([
@@ -89,47 +123,72 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
         setTokenBalance(balance)
       }
     } catch (err) {
-      console.error("Data fetch error:", err)
+      console.error("Vault data fetch error:", err)
     } finally {
       setIsLoading(false)
     }
   }, [walletAddress, isConnected, caller])
 
-  // Fetch on mount and when wallet changes
   useEffect(() => {
     fetchData()
   }, [fetchData])
 
-  // Auto-refresh every 15 seconds
   useEffect(() => {
     const interval = setInterval(fetchData, 15000)
     return () => clearInterval(interval)
   }, [fetchData])
 
+  // ── Derived shapes for components ────────────────────────────────────────
+
+  const vaultStats: VaultStats | null = {
+    tvl,
+    apy: APY_PERCENT,
+    totalShares,
+    pricePerShare,
+  }
+
+  // principalDeposited = shares * 1.0 (what they put in at price=1)
+  // yieldEarned = currentValue - principalDeposited
+  // This is an approximation — accurate enough for demo
+  const principalDeposited = (userShares * 1_000_000n) / 1_000_000n
+  const yieldEarned = userValue > principalDeposited
+    ? userValue - principalDeposited
+    : 0n
+
+  const userPosition: UserPosition | null = isConnected
+    ? {
+        shares: userShares,
+        currentValue: userValue,
+        principalDeposited,
+        yieldEarned,
+      }
+    : null
+
+  // ── Transactions ─────────────────────────────────────────────────────────
+
   const deposit = useCallback(
     async (amount: bigint): Promise<TxResult> => {
-      if (!walletAddress) return { success: false, error: "Not connected" }
+      if (!walletAddress) return { success: false, error: "Wallet not connected" }
       try {
-        // Step 1: Approve
         setTxStatus("approving")
+        setTxError(null)
         await approveToken(walletAddress, amount, signTransaction)
 
-        // Step 2: Deposit
         setTxStatus("submitting")
         const txHash = await depositToVault(walletAddress, amount, signTransaction)
 
-        // Step 3: Confirm
         setTxStatus("confirming")
         setLastTxHash(txHash)
         const result = await pollTransaction(txHash)
 
         if (result.success) {
           setTxStatus("success")
-          fetchData()
+          setLastOperationType("deposit")
+          await fetchData()
           return { success: true, txHash }
         } else {
           setTxStatus("error")
-          setTxError(result.error || "Deposit failed")
+          setTxError(result.error || "Deposit failed on chain")
           return { success: false, error: result.error }
         }
       } catch (err: unknown) {
@@ -144,9 +203,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const withdraw = useCallback(
     async (shares: bigint): Promise<TxResult> => {
-      if (!walletAddress) return { success: false, error: "Not connected" }
+      if (!walletAddress) return { success: false, error: "Wallet not connected" }
       try {
         setTxStatus("submitting")
+        setTxError(null)
         const txHash = await withdrawFromVault(walletAddress, shares, signTransaction)
 
         setTxStatus("confirming")
@@ -155,11 +215,12 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
         if (result.success) {
           setTxStatus("success")
-          fetchData()
+          setLastOperationType("withdraw")
+          await fetchData()
           return { success: true, txHash }
         } else {
           setTxStatus("error")
-          setTxError(result.error || "Withdrawal failed")
+          setTxError(result.error || "Withdrawal failed on chain")
           return { success: false, error: result.error }
         }
       } catch (err: unknown) {
@@ -175,20 +236,20 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const resetTxStatus = useCallback(() => {
     setTxStatus("idle")
     setLastTxHash(null)
+    setLastOperationType(null)
     setTxError(null)
   }, [])
 
   return (
     <VaultContext.Provider
       value={{
-        tvl,
-        pricePerShare,
-        userShares,
-        userValue,
+        vaultStats,
+        userPosition,
         tokenBalance,
         isLoading,
         txStatus,
         lastTxHash,
+        lastOperationType,
         txError,
         deposit,
         withdraw,

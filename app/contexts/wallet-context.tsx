@@ -13,6 +13,7 @@ import {
 } from "@creit-tech/stellar-wallets-kit"
 import { defaultModules } from "@creit-tech/stellar-wallets-kit/modules/utils"
 import { NETWORK_PASSPHRASE } from "@/lib/stellar-rpc"
+import { useToast } from "@/hooks/use-toast"
 
 // Initialize once — static class, no `new`
 if (typeof window !== "undefined") {
@@ -36,6 +37,7 @@ const WalletContext = createContext<WalletContextType | null>(null)
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [walletAddress, setWalletAddress] = useState<string | null>(null)
   const [isConnecting, setIsConnecting] = useState(false)
+  const { toast } = useToast()
 
   // Listen for address/disconnect events from the kit
   useEffect(() => {
@@ -73,12 +75,21 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     try {
       const { address } = await StellarWalletsKit.authModal()
       setWalletAddress(address)
+      toast({
+        title: "Wallet Connected!",
+        description: `Connected as ${address.slice(0, 6)}...${address.slice(-6)}`,
+      })
     } catch (err) {
       console.error("Wallet connection failed:", err)
+      toast({
+        title: "Connection Failed",
+        description: "Could not connect wallet. Please try again.",
+        variant: "destructive",
+      })
     } finally {
       setIsConnecting(false)
     }
-  }, [])
+  }, [toast])
 
   const disconnect = useCallback(() => {
     StellarWalletsKit.disconnect()
